@@ -1,5 +1,6 @@
 pub mod api;
 pub mod catalog;
+pub mod entities;
 pub mod hardware;
 pub mod kds;
 pub mod loyalty;
