@@ -1,4 +1,4 @@
-//! Single-shift order, payment, edit, refund, and hash-chain runner for REQ-SIM-02.
+//! Single-shift order, payment, refund, and hash-chain runner for REQ-SIM-02.
 
 use super::{blueprint::StoreBlueprint, shadow_ledger::ShadowLedger};
 use crema_pos::{
@@ -134,6 +134,21 @@ async fn persist_base_order(
     .await
     .unwrap();
 
+    persist_coffee_line_and_payment(ctx, order_id, pay_id, gross, discount, net, tax, tip, method, ts).await;
+}
+
+async fn persist_coffee_line_and_payment(
+    ctx: &ShiftCtx<'_>,
+    order_id: &str,
+    pay_id: &str,
+    gross: i64,
+    discount: i64,
+    net: i64,
+    tax: i64,
+    tip: i64,
+    method: &str,
+    ts: &str,
+) {
     order_items::ActiveModel {
         id: Set(Uuid::now_v7().to_string()),
         order_id: Set(order_id.into()),
