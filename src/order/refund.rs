@@ -1,7 +1,7 @@
 use super::{
-    checkout::{append_chained_event, load_snapshot},
     error::OrderError,
     models::{OrderSnapshot, RefundOrderRequest},
+    storage::{append_chained_event, load_snapshot},
 };
 use crate::{
     entities::{order_events, order_payments, orders},
