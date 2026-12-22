@@ -1,0 +1,10 @@
+/target/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.env
+.DS_Store
+mutants.out/
+mutants.out.old/
