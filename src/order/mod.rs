@@ -5,6 +5,7 @@ pub mod checkout;
 pub mod error;
 pub mod models;
 pub mod refund;
+pub(crate) mod storage;
 
 pub use checkout::{create_order, edit_order_before_completion, upsert_parked_cart};
 pub use error::OrderError;
