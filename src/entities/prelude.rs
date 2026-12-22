@@ -1,0 +1,30 @@
+//! Convenient entity re-exports for domain repositories.
+
+pub use super::audit_logs::Entity as AuditLogs;
+pub use super::barcode_rules::Entity as BarcodeRules;
+pub use super::cash_drawer_movements::Entity as CashDrawerMovements;
+pub use super::combo_slots::Entity as ComboSlots;
+pub use super::customers::Entity as Customers;
+pub use super::daily_sequences::Entity as DailySequences;
+pub use super::gift_card_transactions::Entity as GiftCardTransactions;
+pub use super::gift_cards::Entity as GiftCards;
+pub use super::inventory_consumption_rules::Entity as InventoryConsumptionRules;
+pub use super::inventory_items::Entity as InventoryItems;
+pub use super::modifier_groups::Entity as ModifierGroups;
+pub use super::modifiers::Entity as Modifiers;
+pub use super::order_events::Entity as OrderEvents;
+pub use super::order_items::Entity as OrderItems;
+pub use super::order_payments::Entity as OrderPayments;
+pub use super::orders::Entity as Orders;
+pub use super::parked_carts::Entity as ParkedCarts;
+pub use super::pos_sessions::Entity as PosSessions;
+pub use super::pos_terminals::Entity as PosTerminals;
+pub use super::print_jobs::Entity as PrintJobs;
+pub use super::product_modifier_groups::Entity as ProductModifierGroups;
+pub use super::products::Entity as Products;
+pub use super::shift_notes::Entity as ShiftNotes;
+pub use super::staff_time_entries::Entity as StaffTimeEntries;
+pub use super::staff_users::Entity as StaffUsers;
+pub use super::store_settings::Entity as StoreSettings;
+pub use super::sync_outbox::Entity as SyncOutbox;
+pub use super::waste_logs::Entity as WasteLogs;
