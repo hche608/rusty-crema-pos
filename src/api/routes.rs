@@ -1,4 +1,4 @@
-use super::{catalog, hardware, kds, order, report, session, state::AppState};
+use super::{catalog, hardware, kds, loyalty, order, report, session, state::AppState};
 use axum::{http::StatusCode, routing::get, Json, Router};
 use serde_json::{json, Value};
 
@@ -16,6 +16,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .nest("/api/v1/orders", order::routes())
         .nest("/api/v1/kds", kds::routes())
         .nest("/api/v1/hardware", hardware::routes())
+        .nest("/api/v1/loyalty", loyalty::routes())
         .nest("/api/v1/reports", report::routes())
         .with_state(state)
 }
