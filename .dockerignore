@@ -1,0 +1,11 @@
+target/
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+.git/
+.github/
+tests/
+scripts/
+docs/
+.env
+.env.*
