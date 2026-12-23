@@ -1,6 +1,6 @@
 use crate::{
-    catalog::CatalogError, hardware::HardwareError, kds::KdsError, order::OrderError,
-    report::ReportError, session::SessionError,
+    catalog::CatalogError, hardware::HardwareError, kds::KdsError, loyalty::LoyaltyError,
+    order::OrderError, report::ReportError, session::SessionError,
 };
 use axum::{
     http::StatusCode,
@@ -129,6 +129,25 @@ impl From<ReportError> for ApiError {
                 (StatusCode::CONFLICT, "REPORT_LEDGER_MISMATCH")
             }
             ReportError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+        };
+        Self::new(status, code, err.to_string())
+    }
+}
+
+impl From<LoyaltyError> for ApiError {
+    fn from(err: LoyaltyError) -> Self {
+        let (status, code) = match &err {
+            LoyaltyError::GiftCardNotFound(_) | LoyaltyError::CustomerNotFound(_) => {
+                (StatusCode::NOT_FOUND, "LOYALTY_NOT_FOUND")
+            }
+            LoyaltyError::GiftCardAlreadyExists(_)
+            | LoyaltyError::GiftCardInactive(_, _)
+            | LoyaltyError::InsufficientGiftCardBalance { .. }
+            | LoyaltyError::InsufficientStamps { .. } => {
+                (StatusCode::CONFLICT, "LOYALTY_CONFLICT")
+            }
+            LoyaltyError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "LOYALTY_INVALID"),
+            LoyaltyError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
         };
         Self::new(status, code, err.to_string())
     }

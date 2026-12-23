@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod error;
 pub mod hardware;
 pub mod kds;
+pub mod loyalty;
 pub mod order;
 pub mod report;
 pub mod routes;
