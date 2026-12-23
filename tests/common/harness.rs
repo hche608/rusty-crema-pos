@@ -8,7 +8,10 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use crema_pos::{api, migrations::Migrator};
+use crema_pos::{
+    api::{router_with_state, AppState},
+    migrations::Migrator,
+};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use tempfile::TempDir;
@@ -34,8 +37,9 @@ impl PosTestApp {
             .await
             .unwrap_or_else(|_| unreachable!());
 
+        let router = router_with_state(AppState::with_db(db.clone()));
         Self {
-            router: api::router(),
+            router,
             db,
             _temp_dir: temp_dir,
         }
