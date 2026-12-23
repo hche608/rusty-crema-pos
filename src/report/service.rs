@@ -35,8 +35,7 @@ pub async fn build_hourly_sales_buckets(
                 raw: ord.paid_at.clone(),
             })?
             .with_timezone(&Utc);
-        let local_hour = parsed.with_timezone(&tz).hour();
-        let entry = buckets.entry(local_hour).or_insert((0, 0));
+        let entry = buckets.entry(parsed.with_timezone(&tz).hour()).or_insert((0, 0));
         entry.0 += 1;
         entry.1 += ord.net_amount_cents;
     }
@@ -84,7 +83,6 @@ pub async fn build_menu_engineering_matrix(
         e.2 += it.net_line_amount_cents;
         e.3 += it.cost_snapshot_cents * active_qty;
     }
-
     Ok(classify_menu_quadrants(agg))
 }
 
@@ -95,20 +93,15 @@ fn classify_menu_quadrants(
     if count == 0 {
         return Vec::new();
     }
-    let total_units: i64 = agg.values().map(|v| v.1).sum();
-    let avg_units = total_units / count;
-
-    let sum_unit_margins: i64 = agg.values().map(|v| (v.2 - v.3) / v.1.max(1)).sum();
-    let avg_unit_margin = sum_unit_margins / count;
+    let avg_units = agg.values().map(|v| v.1).sum::<i64>() / count;
+    let avg_unit_margin = agg.values().map(|v| (v.2 - v.3) / v.1.max(1)).sum::<i64>() / count;
 
     let mut out: Vec<MenuEngineeringItem> = agg
         .into_iter()
         .map(|(product_id, (product_name, units, rev, cogs))| {
             let margin = rev - cogs;
             let unit_margin = margin / units.max(1);
-            let high_pop = units >= avg_units;
-            let high_margin = unit_margin >= avg_unit_margin;
-            let quadrant = match (high_pop, high_margin) {
+            let quadrant = match (units >= avg_units, unit_margin >= avg_unit_margin) {
                 (true, true) => MenuQuadrant::Star,
                 (true, false) => MenuQuadrant::Plowhorse,
                 (false, true) => MenuQuadrant::Puzzle,
@@ -130,9 +123,7 @@ fn classify_menu_quadrants(
     out
 }
 
-/// Generates and verifies a daily Z-Report for `business_date`, asserting the 4-layer
-/// accounting identity (`net == gross - discount + adjustment - refunded`) and reconciling
-/// session cash drawers and tender totals.
+/// Generates and verifies a daily Z-Report for `business_date`.
 pub async fn generate_z_report(
     db: &DatabaseConnection,
     business_date: &str,
@@ -142,52 +133,10 @@ pub async fn generate_z_report(
         .all(db)
         .await?;
 
-    let (mut gross, mut discount, mut adj, mut refunded, mut net, mut tax, mut tips) =
-        (0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
-    let mut order_ids = Vec::with_capacity(day_orders.len());
-    for o in &day_orders {
-        order_ids.push(o.id.clone());
-        gross += o.gross_amount_cents;
-        discount += o.discount_amount_cents;
-        adj += o.adjustment_amount_cents;
-        refunded += o.refunded_amount_cents;
-        net += o.net_amount_cents;
-        tax += o.tax_amount_cents;
-        tips += o.tip_amount_cents;
-    }
-
-    if net != gross - discount + adj - refunded {
-        return Err(ReportError::LedgerIdentityMismatch {
-            business_date: business_date.to_string(),
-            net,
-            gross,
-            discount,
-            adjustment: adj,
-            refunded,
-        });
-    }
-
-    let mut tender_breakdown: BTreeMap<String, Cents> = BTreeMap::new();
-    if !order_ids.is_empty() {
-        let payments = order_payments::Entity::find()
-            .filter(order_payments::Column::OrderId.is_in(order_ids))
-            .all(db)
-            .await?;
-        for p in payments {
-            let entry = tender_breakdown.entry(p.payment_method).or_insert(Cents::ZERO);
-            *entry = *entry + Cents::new(p.amount_cents - p.rounding_adjustment_cents);
-        }
-    }
-
-    let sessions = pos_sessions::Entity::find()
-        .filter(pos_sessions::Column::BusinessDate.eq(business_date))
-        .all(db)
-        .await?;
-    let expected_cash: i64 = sessions.iter().map(|s| s.expected_cash_cents).sum();
-    let counted_cash: i64 = sessions
-        .iter()
-        .map(|s| s.counted_cash_cents.unwrap_or(s.expected_cash_cents))
-        .sum();
+    let (gross, discount, adj, refunded, net, tax, tips, order_ids) =
+        summarize_orders(business_date, &day_orders)?;
+    let tender_breakdown = load_tender_breakdown(db, &order_ids).await?;
+    let (expected_cash, counted_cash) = load_session_cash_totals(db, business_date).await?;
 
     Ok(ZReportSummary {
         business_date: business_date.to_string(),
@@ -204,4 +153,70 @@ pub async fn generate_z_report(
         counted_drawer_cash: Cents::new(counted_cash),
         cash_variance: Cents::new(counted_cash - expected_cash),
     })
+}
+
+#[allow(clippy::type_complexity)]
+fn summarize_orders(
+    business_date: &str,
+    day_orders: &[orders::Model],
+) -> Result<(i64, i64, i64, i64, i64, i64, i64, Vec<String>), ReportError> {
+    let (mut gross, mut discount, mut adj, mut refunded, mut net, mut tax, mut tips) =
+        (0, 0, 0, 0, 0, 0, 0);
+    let mut ids = Vec::with_capacity(day_orders.len());
+    for o in day_orders {
+        ids.push(o.id.clone());
+        gross += o.gross_amount_cents;
+        discount += o.discount_amount_cents;
+        adj += o.adjustment_amount_cents;
+        refunded += o.refunded_amount_cents;
+        net += o.net_amount_cents;
+        tax += o.tax_amount_cents;
+        tips += o.tip_amount_cents;
+    }
+    if net != gross - discount + adj - refunded {
+        return Err(ReportError::LedgerIdentityMismatch {
+            business_date: business_date.to_string(),
+            net,
+            gross,
+            discount,
+            adjustment: adj,
+            refunded,
+        });
+    }
+    Ok((gross, discount, adj, refunded, net, tax, tips, ids))
+}
+
+async fn load_tender_breakdown(
+    db: &DatabaseConnection,
+    order_ids: &[String],
+) -> Result<BTreeMap<String, Cents>, ReportError> {
+    let mut map = BTreeMap::new();
+    if order_ids.is_empty() {
+        return Ok(map);
+    }
+    let payments = order_payments::Entity::find()
+        .filter(order_payments::Column::OrderId.is_in(order_ids.to_vec()))
+        .all(db)
+        .await?;
+    for p in payments {
+        let entry = map.entry(p.payment_method).or_insert(Cents::ZERO);
+        *entry = *entry + Cents::new(p.amount_cents - p.rounding_adjustment_cents);
+    }
+    Ok(map)
+}
+
+async fn load_session_cash_totals(
+    db: &DatabaseConnection,
+    business_date: &str,
+) -> Result<(i64, i64), ReportError> {
+    let sessions = pos_sessions::Entity::find()
+        .filter(pos_sessions::Column::BusinessDate.eq(business_date))
+        .all(db)
+        .await?;
+    let expected = sessions.iter().map(|s| s.expected_cash_cents).sum();
+    let counted = sessions
+        .iter()
+        .map(|s| s.counted_cash_cents.unwrap_or(s.expected_cash_cents))
+        .sum();
+    Ok((expected, counted))
 }
