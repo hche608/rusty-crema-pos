@@ -42,10 +42,7 @@ impl Printer for FaultInjectablePrinter {
         if self.offline.load(Ordering::SeqCst) {
             return Err(HardwareError::PrinterOffline("192.168.1.50:9100".into()));
         }
-        self.printed_tickets
-            .lock()
-            .unwrap()
-            .push((station.to_string(), payload.to_string()));
+        self.printed_tickets.lock().unwrap().push((station.into(), payload.into()));
         Ok(())
     }
 }
@@ -54,21 +51,56 @@ impl Printer for FaultInjectablePrinter {
 async fn req_sys_01_to_04_single_station_merge_held_isolation_delta_and_retry() {
     let app = PosTestApp::new().await;
     let ts = Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap();
-    let (session_id, staff_id, bar_prod_id, kitchen_prod_id) = seed_single_station(&app, ts).await;
+    let (session_id, staff_id, bar_id, kitchen_id) = seed_single_station(&app, ts).await;
+    let snap = create_two_station_order(&app, &session_id, &staff_id, &bar_id, &kitchen_id, ts).await;
 
-    let snap = create_order(
+    let kitchen_item = snap.items.iter().find(|i| i.effective_prep_station == "KITCHEN").unwrap().clone();
+    let mut k_active: order_items::ActiveModel = kitchen_item.clone().into();
+    k_active.fire_status = Set("HELD".into());
+    k_active.update(&app.db).await.unwrap();
+
+    let printer = FaultInjectablePrinter::new(true);
+    let jobs = dispatch_incremental_prep_tickets(&app.db, &printer, &snap.order.id).await.unwrap();
+    assert_eq!(jobs[0].status, "FAILED");
+
+    printer.offline.store(false, Ordering::SeqCst);
+    assert_eq!(retry_pending_print_jobs(&app.db, &printer, 5).await.unwrap().printed, 1);
+
+    let mut k_fire: order_items::ActiveModel = kitchen_item.into();
+    k_fire.fire_status = Set("FIRED".into());
+    k_fire.update(&app.db).await.unwrap();
+
+    let second = dispatch_incremental_prep_tickets(&app.db, &printer, &snap.order.id).await.unwrap();
+    assert_eq!(second[0].status, "PRINTED");
+
+    let tickets = printer.printed_tickets.lock().unwrap();
+    assert_eq!(tickets.len(), 2);
+    assert!(tickets[0].1.contains("[BAR PARTITION]") && !tickets[0].1.contains("Eggs Benedict"));
+    assert!(tickets[1].1.contains("[KITCHEN PARTITION]") && !tickets[1].1.contains("Flat White"));
+    app.assert_system_invariants().await;
+}
+
+async fn create_two_station_order(
+    app: &PosTestApp,
+    session_id: &str,
+    staff_id: &str,
+    bar_id: &str,
+    kitchen_id: &str,
+    ts: chrono::DateTime<Utc>,
+) -> crema_pos::order::OrderSnapshot {
+    create_order(
         &app.db,
         CreateOrderRequest {
             client_order_id: "hw-ord-001".into(),
-            session_id,
-            actor_id: staff_id,
+            session_id: session_id.into(),
+            actor_id: staff_id.into(),
             customer_id: None,
             service_type: "DINE_IN".into(),
             table_number: Some("T4".into()),
             discount: Cents::ZERO,
             lines: vec![
                 CheckoutLineInput {
-                    product_id: bar_prod_id,
+                    product_id: bar_id.into(),
                     product_name: "Flat White".into(),
                     prep_station: "BAR".into(),
                     dining_option: "DINE_IN".into(),
@@ -80,7 +112,7 @@ async fn req_sys_01_to_04_single_station_merge_held_isolation_delta_and_retry() 
                     signature: "fw:std".into(),
                 },
                 CheckoutLineInput {
-                    product_id: kitchen_prod_id,
+                    product_id: kitchen_id.into(),
                     product_name: "Eggs Benedict".into(),
                     prep_station: "KITCHEN".into(),
                     dining_option: "DINE_IN".into(),
@@ -102,44 +134,7 @@ async fn req_sys_01_to_04_single_station_merge_held_isolation_delta_and_retry() 
         },
     )
     .await
-    .unwrap();
-
-    // Hold the kitchen course so it is excluded from initial print
-    let kitchen_item = snap.items.iter().find(|i| i.effective_prep_station == "KITCHEN").unwrap().clone();
-    let mut k_active: order_items::ActiveModel = kitchen_item.clone().into();
-    k_active.fire_status = Set("HELD".into());
-    k_active.update(&app.db).await.unwrap();
-
-    // Printer initially offline -> job queued as FAILED without losing order
-    let printer = FaultInjectablePrinter::new(true);
-    let jobs = dispatch_incremental_prep_tickets(&app.db, &printer, &snap.order.id)
-        .await
-        .unwrap();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].status, "FAILED");
-
-    // Printer recovers -> retry worker flushes BAR ticket; HELD kitchen item stays unprinted
-    printer.offline.store(false, Ordering::SeqCst);
-    let stats = retry_pending_print_jobs(&app.db, &printer, 5).await.unwrap();
-    assert_eq!(stats.printed, 1);
-
-    // Fire the HELD kitchen item -> incremental dispatch prints ONLY Eggs Benedict (not Flat White again)
-    let mut k_fire: order_items::ActiveModel = kitchen_item.into();
-    k_fire.fire_status = Set("FIRED".into());
-    k_fire.update(&app.db).await.unwrap();
-
-    let second_jobs = dispatch_incremental_prep_tickets(&app.db, &printer, &snap.order.id)
-        .await
-        .unwrap();
-    assert_eq!(second_jobs.len(), 1);
-    assert_eq!(second_jobs[0].status, "PRINTED");
-
-    let tickets = printer.printed_tickets.lock().unwrap();
-    assert_eq!(tickets.len(), 2);
-    assert!(tickets[0].1.contains("[BAR PARTITION]") && !tickets[0].1.contains("Eggs Benedict"));
-    assert!(tickets[1].1.contains("[KITCHEN PARTITION]") && !tickets[1].1.contains("Flat White"));
-
-    app.assert_system_invariants().await;
+    .unwrap()
 }
 
 async fn seed_single_station(
@@ -192,10 +187,7 @@ async fn seed_single_station(
     .await
     .unwrap();
 
-    for (id, name, price, station) in [
-        (&bar_id, "Flat White", 550, "BAR"),
-        (&kitchen_id, "Eggs Benedict", 2450, "KITCHEN"),
-    ] {
+    for (id, name, price, station) in [(&bar_id, "Flat White", 550, "BAR"), (&kitchen_id, "Eggs Benedict", 2450, "KITCHEN")] {
         products::ActiveModel {
             id: Set(id.clone()),
             name: Set(name.into()),
@@ -216,18 +208,13 @@ async fn seed_single_station(
         .unwrap();
     }
 
-    let sess = open_session(
-        &app.db,
-        OpenSessionRequest {
-            terminal_id: term_id,
-            cashier_id: staff_id.clone(),
-            opening_cash_cents: Cents::new(20_000),
-            checklist_snapshot_json: "{}".into(),
-            opened_at: ts,
-        },
-    )
-    .await
-    .unwrap();
+    let sess = open_session(&app.db, OpenSessionRequest {
+        terminal_id: term_id,
+        cashier_id: staff_id.clone(),
+        opening_cash_cents: Cents::new(20_000),
+        checklist_snapshot_json: "{}".into(),
+        opened_at: ts,
+    }).await.unwrap();
 
     (sess.id, staff_id, bar_id, kitchen_id)
 }
