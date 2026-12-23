@@ -1,19 +1,16 @@
-use axum::{routing::get, Json, Router};
-use serde::Serialize;
+//! Axum HTTP API layer: domain-isolated subrouters, shared application state,
+//! and typed domain-to-HTTP error mapping.
 
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    service: &'static str,
-}
+pub mod catalog;
+pub mod error;
+pub mod hardware;
+pub mod kds;
+pub mod order;
+pub mod report;
+pub mod routes;
+pub mod session;
+pub mod state;
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        service: "crema-pos",
-    })
-}
-
-pub fn router() -> Router {
-    Router::new().route("/api/v1/health", get(health))
-}
+pub use error::ApiError;
+pub use routes::{router, router_with_state};
+pub use state::{AppState, NoopPrinter};
