@@ -1,6 +1,6 @@
 use crate::{
     catalog::CatalogError, hardware::HardwareError, kds::KdsError, loyalty::LoyaltyError,
-    order::OrderError, report::ReportError, session::SessionError,
+    operations::OperationsError, order::OrderError, report::ReportError, session::SessionError,
 };
 use axum::{
     http::StatusCode,
@@ -18,11 +18,7 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-        }
+        Self { status, code, message: message.into() }
     }
 }
 
@@ -39,9 +35,7 @@ impl From<SessionError> for ApiError {
             SessionError::SessionNotFound(_) => (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"),
             SessionError::SessionAlreadyOpen(_)
             | SessionError::SessionAlreadyClosed(_)
-            | SessionError::InProgressOrdersBlockClose { .. } => {
-                (StatusCode::CONFLICT, "SESSION_CONFLICT")
-            }
+            | SessionError::InProgressOrdersBlockClose { .. } => (StatusCode::CONFLICT, "SESSION_CONFLICT"),
             SessionError::StoreNotConfigured
             | SessionError::InvalidBusinessDate(_)
             | SessionError::InvalidDrawerAmount => (StatusCode::UNPROCESSABLE_ENTITY, "SESSION_INVALID"),
@@ -57,9 +51,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::ProductNotFound(_)
             | CatalogError::ModifierGroupNotFound(_)
             | CatalogError::BarcodeNotFound(_) => (StatusCode::NOT_FOUND, "CATALOG_NOT_FOUND"),
-            CatalogError::InsufficientDailyStock { .. } => {
-                (StatusCode::CONFLICT, "INSUFFICIENT_STOCK")
-            }
+            CatalogError::InsufficientDailyStock { .. } => (StatusCode::CONFLICT, "INSUFFICIENT_STOCK"),
             CatalogError::ModifierDeadEnd { .. } | CatalogError::InvalidGroupBounds { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "CATALOG_VALIDATION")
             }
@@ -77,9 +69,7 @@ impl From<OrderError> for ApiError {
             | OrderError::OrderItemNotFound(_) => (StatusCode::NOT_FOUND, "ORDER_NOT_FOUND"),
             OrderError::ParkedCartVersionConflict(_)
             | OrderError::SessionNotOpen(_)
-            | OrderError::OrderEditAfterPreparation(_) => {
-                (StatusCode::CONFLICT, "ORDER_CONFLICT")
-            }
+            | OrderError::OrderEditAfterPreparation(_) => (StatusCode::CONFLICT, "ORDER_CONFLICT"),
             OrderError::NegativeOrderEditDelta
             | OrderError::PaymentMismatch { .. }
             | OrderError::RefundExceedsBalance { .. }
@@ -93,13 +83,9 @@ impl From<OrderError> for ApiError {
 impl From<KdsError> for ApiError {
     fn from(err: KdsError) -> Self {
         let (status, code) = match &err {
-            KdsError::OrderNotFound(_) | KdsError::OrderItemNotFound(_) => {
-                (StatusCode::NOT_FOUND, "KDS_NOT_FOUND")
-            }
+            KdsError::OrderNotFound(_) | KdsError::OrderItemNotFound(_) => (StatusCode::NOT_FOUND, "KDS_NOT_FOUND"),
             KdsError::ItemStillHeld(_) => (StatusCode::CONFLICT, "KDS_ITEM_HELD"),
-            KdsError::InvalidBumpQuantity { .. } => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "KDS_INVALID_BUMP")
-            }
+            KdsError::InvalidBumpQuantity { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "KDS_INVALID_BUMP"),
             KdsError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
         };
         Self::new(status, code, err.to_string())
@@ -125,9 +111,7 @@ impl From<ReportError> for ApiError {
             ReportError::InvalidTimezone(_) | ReportError::InvalidOrderTimestamp { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "REPORT_INVALID_INPUT")
             }
-            ReportError::LedgerIdentityMismatch { .. } => {
-                (StatusCode::CONFLICT, "REPORT_LEDGER_MISMATCH")
-            }
+            ReportError::LedgerIdentityMismatch { .. } => (StatusCode::CONFLICT, "REPORT_LEDGER_MISMATCH"),
             ReportError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
         };
         Self::new(status, code, err.to_string())
@@ -143,11 +127,28 @@ impl From<LoyaltyError> for ApiError {
             LoyaltyError::GiftCardAlreadyExists(_)
             | LoyaltyError::GiftCardInactive(_, _)
             | LoyaltyError::InsufficientGiftCardBalance { .. }
-            | LoyaltyError::InsufficientStamps { .. } => {
-                (StatusCode::CONFLICT, "LOYALTY_CONFLICT")
-            }
+            | LoyaltyError::InsufficientStamps { .. } => (StatusCode::CONFLICT, "LOYALTY_CONFLICT"),
             LoyaltyError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "LOYALTY_INVALID"),
             LoyaltyError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+        };
+        Self::new(status, code, err.to_string())
+    }
+}
+
+impl From<OperationsError> for ApiError {
+    fn from(err: OperationsError) -> Self {
+        let (status, code) = match &err {
+            OperationsError::InvalidPin => (StatusCode::UNAUTHORIZED, "OPS_INVALID_PIN"),
+            OperationsError::StaffNotFound(_) | OperationsError::InventoryItemNotFound(_) => {
+                (StatusCode::NOT_FOUND, "OPS_NOT_FOUND")
+            }
+            OperationsError::AlreadyClockedIn(_)
+            | OperationsError::NotClockedIn(_)
+            | OperationsError::InsufficientInventoryStock { .. } => {
+                (StatusCode::CONFLICT, "OPS_CONFLICT")
+            }
+            OperationsError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "OPS_INVALID"),
+            OperationsError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
         };
         Self::new(status, code, err.to_string())
     }

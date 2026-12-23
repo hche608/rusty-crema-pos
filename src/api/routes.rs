@@ -1,4 +1,6 @@
-use super::{catalog, hardware, kds, loyalty, order, report, session, state::AppState};
+use super::{
+    catalog, hardware, kds, loyalty, operations, order, report, session, state::AppState,
+};
 use axum::{http::StatusCode, routing::get, Json, Router};
 use serde_json::{json, Value};
 
@@ -7,7 +9,7 @@ pub fn router() -> Router {
     Router::new().route("/api/v1/health", get(health))
 }
 
-/// Full stateful HTTP router mounting all completed domain subrouters under `/api/v1`.
+/// Full stateful HTTP router mounting all 8 domain subrouters under `/api/v1`.
 pub fn router_with_state(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
@@ -17,6 +19,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .nest("/api/v1/kds", kds::routes())
         .nest("/api/v1/hardware", hardware::routes())
         .nest("/api/v1/loyalty", loyalty::routes())
+        .nest("/api/v1/operations", operations::routes())
         .nest("/api/v1/reports", report::routes())
         .with_state(state)
 }
