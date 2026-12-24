@@ -6,8 +6,8 @@ use super::models::{
 use crate::entities::{inventory_items, inventory_waste_logs, staff_time_entries, staff_users};
 use crate::shared::Cents;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
-    Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, QueryFilter, Set, Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -134,36 +134,9 @@ pub async fn log_inventory_waste(
         return Err(OperationsError::InvalidWasteQuantity(req.quantity_delta));
     }
     let txn = db.begin().await?;
-    let inv = inventory_items::Entity::find_by_id(&req.inventory_item_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| OperationsError::InventoryItemNotFound(req.inventory_item_id.clone()))?;
-
-    let backend = txn.get_database_backend();
-    let sql = if backend == DatabaseBackend::Sqlite {
-        "UPDATE inventory_items SET current_stock = MAX(0, current_stock - $1) WHERE id = $2"
-    } else {
-        "UPDATE inventory_items SET current_stock = GREATEST(0, current_stock - $1) WHERE id = $2"
-    };
-    txn.execute(Statement::from_sql_and_values(
-        backend,
-        sql,
-        [req.quantity_delta.into(), req.inventory_item_id.clone().into()],
-    ))
-    .await?;
-
-    let cost_loss = inv.unit_cost * req.quantity_delta;
-    let model = inventory_waste_logs::ActiveModel {
-        id: Set(Uuid::new_v4().to_string()),
-        inventory_item_id: Set(req.inventory_item_id),
-        quantity_delta: Set(req.quantity_delta),
-        reason: Set(req.reason),
-        cost_loss: Set(cost_loss),
-        actor_id: Set(req.actor_id),
-        created_at: Set(req.logged_at.to_rfc3339()),
-    }
-    .insert(&txn)
-    .await?;
+    let unit_cost =
+        deduct_inventory_stock_in_tx(&txn, &req.inventory_item_id, req.quantity_delta).await?;
+    let model = insert_waste_log_in_tx(&txn, req, unit_cost).await?;
     txn.commit().await?;
 
     Ok(WasteLogDto {
@@ -175,6 +148,50 @@ pub async fn log_inventory_waste(
         actor_id: model.actor_id,
         created_at: model.created_at,
     })
+}
+
+async fn deduct_inventory_stock_in_tx<C: ConnectionTrait>(
+    conn: &C,
+    inventory_item_id: &str,
+    quantity_delta: i64,
+) -> Result<i64, OperationsError> {
+    let inv = inventory_items::Entity::find_by_id(inventory_item_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| OperationsError::InventoryItemNotFound(inventory_item_id.to_string()))?;
+
+    let backend = conn.get_database_backend();
+    let sql = if backend == DatabaseBackend::Sqlite {
+        "UPDATE inventory_items SET current_stock = MAX(0, current_stock - $1) WHERE id = $2"
+    } else {
+        "UPDATE inventory_items SET current_stock = GREATEST(0, current_stock - $1) WHERE id = $2"
+    };
+    conn.execute(Statement::from_sql_and_values(
+        backend,
+        sql,
+        [quantity_delta.into(), inventory_item_id.into()],
+    ))
+    .await?;
+    Ok(inv.unit_cost)
+}
+
+async fn insert_waste_log_in_tx<C: ConnectionTrait>(
+    conn: &C,
+    req: LogWasteRequest,
+    unit_cost: i64,
+) -> Result<inventory_waste_logs::Model, OperationsError> {
+    inventory_waste_logs::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        inventory_item_id: Set(req.inventory_item_id),
+        quantity_delta: Set(req.quantity_delta),
+        reason: Set(req.reason),
+        cost_loss: Set(unit_cost * req.quantity_delta),
+        actor_id: Set(req.actor_id),
+        created_at: Set(req.logged_at.to_rfc3339()),
+    }
+    .insert(conn)
+    .await
+    .map_err(OperationsError::Database)
 }
 
 fn role_satisfies(actual: &str, required: &str) -> bool {

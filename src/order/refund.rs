@@ -1,13 +1,13 @@
 use super::error::OrderError;
 use super::ledger::enqueue_sync_event;
-use super::models::{OrderSnapshot, RefundOrderRequest};
+use super::models::{OrderSnapshot, RefundLineRequest, RefundOrderRequest};
 use super::repository::load_order_snapshot;
 use crate::entities::{cash_drawer_movements, order_events, order_items, order_payments, orders};
 use crate::loyalty::{refund_gift_card_in_tx, RefundGiftCardRequest};
 use crate::shared::{cumulative_refund_delta, next_chain_hash, Cents};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
-    QueryOrder, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -20,26 +20,47 @@ pub async fn refund_order(
         return Err(OrderError::InvalidCheckout("Refund lines cannot be empty".into()));
     }
     let txn = db.begin().await?;
-    let ord = orders::Entity::find_by_id(&req.order_id)
-        .one(&txn)
+    let ord = load_refundable_order(&txn, &req.order_id).await?;
+    let total_refund_delta = apply_refund_lines(&txn, &req.order_id, &req.lines).await?;
+    validate_refund_cap(&ord, total_refund_delta)?;
+
+    let refunded_at_str = req.refunded_at.to_rfc3339();
+    record_refund_settlement(&txn, &ord, &req, total_refund_delta, &refunded_at_str).await?;
+    finalize_refund_order_state(&txn, ord, &req, total_refund_delta, &refunded_at_str).await?;
+
+    txn.commit().await?;
+    load_order_snapshot(db, &req.order_id).await
+}
+
+async fn load_refundable_order<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+) -> Result<orders::Model, OrderError> {
+    let ord = orders::Entity::find_by_id(order_id)
+        .one(conn)
         .await?
-        .ok_or_else(|| OrderError::OrderNotFound(req.order_id.clone()))?;
+        .ok_or_else(|| OrderError::OrderNotFound(order_id.to_string()))?;
     if ord.status == "VOIDED" {
         return Err(OrderError::OrderNotEditable(ord.id, ord.status));
     }
+    Ok(ord)
+}
 
+async fn apply_refund_lines<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+    lines: &[RefundLineRequest],
+) -> Result<i64, OrderError> {
     let mut total_refund_delta = 0i64;
-    for rline in &req.lines {
+    for rline in lines {
         if rline.refund_quantity <= 0 {
-            return Err(OrderError::InvalidCheckout(
-                "Refund quantity must be positive".into(),
-            ));
+            return Err(OrderError::InvalidCheckout("Refund quantity must be positive".into()));
         }
         let item = order_items::Entity::find_by_id(&rline.order_item_id)
-            .one(&txn)
+            .one(conn)
             .await?
             .ok_or_else(|| OrderError::ItemNotFound(rline.order_item_id.clone()))?;
-        if item.order_id != req.order_id {
+        if item.order_id != order_id {
             return Err(OrderError::ItemNotFound(rline.order_item_id.clone()));
         }
         let next_ref_qty = item.refunded_quantity + rline.refund_quantity;
@@ -61,26 +82,37 @@ pub async fn refund_order(
 
         let mut active_it: order_items::ActiveModel = item.into();
         active_it.refunded_quantity = Set(next_ref_qty);
-        active_it.update(&txn).await?;
+        active_it.update(conn).await?;
     }
+    Ok(total_refund_delta)
+}
 
+fn validate_refund_cap(ord: &orders::Model, total_refund_delta: i64) -> Result<(), OrderError> {
     if total_refund_delta <= 0 || ord.refunded_total + total_refund_delta > ord.net_total {
         return Err(OrderError::RefundExceedsNetTotal {
-            order_id: ord.id,
+            order_id: ord.id.clone(),
             attempted: ord.refunded_total + total_refund_delta,
             net_total: ord.net_total,
         });
     }
+    Ok(())
+}
 
+async fn record_refund_settlement<C: ConnectionTrait>(
+    conn: &C,
+    ord: &orders::Model,
+    req: &RefundOrderRequest,
+    total_refund_delta: i64,
+    refunded_at_str: &str,
+) -> Result<(), OrderError> {
     let payments = order_payments::Entity::find()
         .filter(order_payments::Column::OrderId.eq(&req.order_id))
-        .all(&txn)
+        .all(conn)
         .await?;
     let primary_method = payments
         .first()
         .map(|p| p.payment_method.clone())
         .unwrap_or_else(|| "CASH".to_string());
-    let refunded_at_str = req.refunded_at.to_rfc3339();
 
     order_payments::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
@@ -88,21 +120,21 @@ pub async fn refund_order(
         payment_method: Set(primary_method.clone()),
         amount: Set(-total_refund_delta),
         status: Set("REFUNDED".to_string()),
-        created_at: Set(refunded_at_str.clone()),
+        created_at: Set(refunded_at_str.to_string()),
     }
-    .insert(&txn)
+    .insert(conn)
     .await?;
 
     if primary_method == "GIFT_CARD" {
         if let Some(ref card_id) = req.gift_card_id {
             refund_gift_card_in_tx(
-                &txn,
+                conn,
                 RefundGiftCardRequest {
                     card_id: card_id.clone(),
                     order_id: req.order_id.clone(),
                     amount: Cents(total_refund_delta),
                     actor_id: req.actor_id.clone(),
-                    refunded_at: refunded_at_str.clone(),
+                    refunded_at: refunded_at_str.to_string(),
                 },
             )
             .await
@@ -116,12 +148,21 @@ pub async fn refund_order(
             movement_type: Set("CASH_REFUND".to_string()),
             amount: Set(total_refund_delta),
             reason: Set(format!("Order {} refund", ord.order_no)),
-            created_at: Set(refunded_at_str.clone()),
+            created_at: Set(refunded_at_str.to_string()),
         }
-        .insert(&txn)
+        .insert(conn)
         .await?;
     }
+    Ok(())
+}
 
+async fn finalize_refund_order_state<C: ConnectionTrait>(
+    conn: &C,
+    ord: orders::Model,
+    req: &RefundOrderRequest,
+    total_refund_delta: i64,
+    refunded_at_str: &str,
+) -> Result<(), OrderError> {
     let next_refunded = ord.refunded_total + total_refund_delta;
     let next_status = if next_refunded >= ord.net_total {
         "REFUNDED"
@@ -131,27 +172,18 @@ pub async fn refund_order(
     let mut active_ord: orders::ActiveModel = ord.into();
     active_ord.refunded_total = Set(next_refunded);
     active_ord.status = Set(next_status.to_string());
-    active_ord.update(&txn).await?;
+    active_ord.update(conn).await?;
 
-    append_refund_event(
-        &txn,
-        &req.order_id,
-        &req.actor_id,
-        total_refund_delta,
-        &refunded_at_str,
-    )
-    .await?;
+    append_refund_event(conn, &req.order_id, &req.actor_id, total_refund_delta, refunded_at_str)
+        .await?;
     enqueue_sync_event(
-        &txn,
+        conn,
         "REFUND",
         &req.order_id,
         json!({ "order_id": req.order_id, "refund_delta": total_refund_delta }),
-        &refunded_at_str,
+        refunded_at_str,
     )
-    .await?;
-
-    txn.commit().await?;
-    load_order_snapshot(db, &req.order_id).await
+    .await
 }
 
 async fn append_refund_event<C: ConnectionTrait>(
@@ -183,6 +215,3 @@ async fn append_refund_event<C: ConnectionTrait>(
     .await?;
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _touch_stmt(_: Statement, _: DatabaseBackend) {}
