@@ -4,7 +4,7 @@ use super::models::{
     StationQueueResponse, StationTicketGroup,
 };
 use crate::entities::{order_events, order_items, orders};
-use crate::shared::{next_chain_hash, Cents};
+use crate::shared::next_chain_hash;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, Set, TransactionTrait,
@@ -26,25 +26,7 @@ pub async fn list_station_queue(
 
     let mut tickets = Vec::new();
     for ord in paid_orders {
-        let items = order_items::Entity::find()
-            .filter(order_items::Column::OrderId.eq(&ord.id))
-            .filter(order_items::Column::PrepStation.eq(&station_upper))
-            .all(db)
-            .await?;
-        let pending: Vec<StationItemView> = items
-            .into_iter()
-            .filter(|it| it.prepared_quantity < it.quantity)
-            .map(|it| StationItemView {
-                item_id: it.id,
-                product_name: it.product_name_snapshot,
-                dining_option: ord.service_type.clone(),
-                quantity: it.quantity,
-                prepared_quantity: it.prepared_quantity,
-                course_number: it.course_number,
-                course_status: it.course_status,
-                modifiers_snapshot_json: it.modifiers_snapshot_json,
-            })
-            .collect();
+        let pending = load_pending_station_items(db, &ord.id, &ord.service_type, &station_upper).await?;
         if !pending.is_empty() {
             tickets.push(StationTicketGroup {
                 order_id: ord.id,
@@ -62,6 +44,33 @@ pub async fn list_station_queue(
     })
 }
 
+async fn load_pending_station_items<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+    service_type: &str,
+    station: &str,
+) -> Result<Vec<StationItemView>, KdsError> {
+    let items = order_items::Entity::find()
+        .filter(order_items::Column::OrderId.eq(order_id))
+        .filter(order_items::Column::PrepStation.eq(station))
+        .all(conn)
+        .await?;
+    Ok(items
+        .into_iter()
+        .filter(|it| it.prepared_quantity < it.quantity)
+        .map(|it| StationItemView {
+            item_id: it.id,
+            product_name: it.product_name_snapshot,
+            dining_option: service_type.to_string(),
+            quantity: it.quantity,
+            prepared_quantity: it.prepared_quantity,
+            course_number: it.course_number,
+            course_status: it.course_status,
+            modifiers_snapshot_json: it.modifiers_snapshot_json,
+        })
+        .collect())
+}
+
 pub async fn bump_order_item(
     db: &DatabaseConnection,
     order_id: &str,
@@ -72,39 +81,8 @@ pub async fn bump_order_item(
         return Err(KdsError::InvalidBumpQuantity(req.bump_qty));
     }
     let txn = db.begin().await?;
-    let ord = orders::Entity::find_by_id(order_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| KdsError::OrderNotFound(order_id.to_string()))?;
-    if ord.status != "PAID" {
-        return Err(KdsError::InvalidOrderState {
-            order_id: ord.id,
-            status: ord.status,
-        });
-    }
-
-    let item = order_items::Entity::find_by_id(item_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| KdsError::ItemNotFound(item_id.to_string()))?;
-    if item.order_id != order_id {
-        return Err(KdsError::ItemNotFound(item_id.to_string()));
-    }
-    if item.course_status != "FIRED" {
-        return Err(KdsError::CourseHeld(item.course_number));
-    }
-    let new_prepared = item.prepared_quantity + req.bump_qty;
-    if new_prepared > item.quantity {
-        return Err(KdsError::BumpOverflow {
-            item_id: item.id,
-            prepared: new_prepared,
-            total: item.quantity,
-        });
-    }
-
-    let mut active: order_items::ActiveModel = item.into();
-    active.prepared_quantity = Set(new_prepared);
-    active.update(&txn).await?;
+    require_paid_order(&txn, order_id).await?;
+    apply_item_bump(&txn, order_id, item_id, req.bump_qty).await?;
 
     let all_items = order_items::Entity::find()
         .filter(order_items::Column::OrderId.eq(order_id))
@@ -128,23 +106,43 @@ pub async fn bump_order_item(
     Ok(all_ready)
 }
 
+async fn apply_item_bump<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+    item_id: &str,
+    bump_qty: i64,
+) -> Result<(), KdsError> {
+    let item = order_items::Entity::find_by_id(item_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| KdsError::ItemNotFound(item_id.to_string()))?;
+    if item.order_id != order_id {
+        return Err(KdsError::ItemNotFound(item_id.to_string()));
+    }
+    if item.course_status != "FIRED" {
+        return Err(KdsError::CourseHeld(item.course_number));
+    }
+    let new_prepared = item.prepared_quantity + bump_qty;
+    if new_prepared > item.quantity {
+        return Err(KdsError::BumpOverflow {
+            item_id: item.id,
+            prepared: new_prepared,
+            total: item.quantity,
+        });
+    }
+    let mut active: order_items::ActiveModel = item.into();
+    active.prepared_quantity = Set(new_prepared);
+    active.update(conn).await?;
+    Ok(())
+}
+
 pub async fn fire_order_course(
     db: &DatabaseConnection,
     order_id: &str,
     req: CourseActionRequest,
 ) -> Result<u64, KdsError> {
     let txn = db.begin().await?;
-    let ord = orders::Entity::find_by_id(order_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| KdsError::OrderNotFound(order_id.to_string()))?;
-    if ord.status != "PAID" {
-        return Err(KdsError::InvalidOrderState {
-            order_id: ord.id,
-            status: ord.status,
-        });
-    }
-
+    require_paid_order(&txn, order_id).await?;
     let items = order_items::Entity::find()
         .filter(order_items::Column::OrderId.eq(order_id))
         .filter(order_items::Column::CourseNumber.eq(req.course_number))
@@ -159,7 +157,6 @@ pub async fn fire_order_course(
             fired_count += 1;
         }
     }
-
     append_kds_event(
         &txn,
         order_id,
@@ -179,8 +176,30 @@ pub async fn expo_complete_order(
     req: ExpoCompleteRequest,
 ) -> Result<(), KdsError> {
     let txn = db.begin().await?;
+    let ord = require_paid_order(&txn, order_id).await?;
+    ensure_all_items_prepared(&txn, order_id).await?;
+    let mut active: orders::ActiveModel = ord.into();
+    active.status = Set("COMPLETED".to_string());
+    active.update(&txn).await?;
+    append_kds_event(
+        &txn,
+        order_id,
+        "ORDER_COMPLETED",
+        &req.actor_id,
+        json!({ "order_id": order_id }),
+        &req.completed_at.to_rfc3339(),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn require_paid_order<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+) -> Result<orders::Model, KdsError> {
     let ord = orders::Entity::find_by_id(order_id)
-        .one(&txn)
+        .one(conn)
         .await?
         .ok_or_else(|| KdsError::OrderNotFound(order_id.to_string()))?;
     if ord.status != "PAID" {
@@ -189,10 +208,16 @@ pub async fn expo_complete_order(
             status: ord.status,
         });
     }
+    Ok(ord)
+}
 
+async fn ensure_all_items_prepared<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+) -> Result<(), KdsError> {
     let items = order_items::Entity::find()
         .filter(order_items::Column::OrderId.eq(order_id))
-        .all(&txn)
+        .all(conn)
         .await?;
     let mut pending_by_station: BTreeMap<String, i64> = BTreeMap::new();
     for it in items {
@@ -209,21 +234,6 @@ pub async fn expo_complete_order(
             .join(", ");
         return Err(KdsError::IncompleteItems(details));
     }
-
-    let mut active: orders::ActiveModel = ord.into();
-    active.status = Set("COMPLETED".to_string());
-    active.update(&txn).await?;
-
-    append_kds_event(
-        &txn,
-        order_id,
-        "ORDER_COMPLETED",
-        &req.actor_id,
-        json!({ "order_id": order_id }),
-        &req.completed_at.to_rfc3339(),
-    )
-    .await?;
-    txn.commit().await?;
     Ok(())
 }
 
@@ -267,6 +277,3 @@ async fn append_kds_event<C: ConnectionTrait>(
     .await?;
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _cents_guard(_: Cents) {}
