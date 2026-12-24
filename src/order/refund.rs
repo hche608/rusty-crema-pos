@@ -1,135 +1,188 @@
-use super::{
-    error::OrderError,
-    ledger::{append_order_event, update_session_expected_cash},
-    models::{OrderSnapshot, RefundOrderRequest},
-    repository::load_order_snapshot,
-};
-use crate::{
-    entities::{order_events, order_items, order_payments, orders, pos_sessions},
-    shared::{compute_cumulative_refund, Cents},
-};
+use super::error::OrderError;
+use super::ledger::enqueue_sync_event;
+use super::models::{OrderSnapshot, RefundOrderRequest};
+use super::repository::load_order_snapshot;
+use crate::entities::{cash_drawer_movements, order_events, order_items, order_payments, orders};
+use crate::loyalty::{refund_gift_card_in_tx, RefundGiftCardRequest};
+use crate::shared::{cumulative_refund_delta, next_chain_hash, Cents};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
+    QueryOrder, Set, Statement, TransactionTrait,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 pub async fn refund_order(
-    db: &DatabaseConnection,
+    db: &sea_orm::DatabaseConnection,
     req: RefundOrderRequest,
 ) -> Result<OrderSnapshot, OrderError> {
+    if req.lines.is_empty() {
+        return Err(OrderError::InvalidCheckout("Refund lines cannot be empty".into()));
+    }
     let txn = db.begin().await?;
-    let existing_ev = order_events::Entity::find()
-        .filter(order_events::Column::IdempotencyKey.eq(&req.idempotency_key))
+    let ord = orders::Entity::find_by_id(&req.order_id)
         .one(&txn)
-        .await?;
-    if existing_ev.is_some() {
-        txn.commit().await?;
-        return load_order_snapshot(db, &req.order_id).await;
+        .await?
+        .ok_or_else(|| OrderError::OrderNotFound(req.order_id.clone()))?;
+    if ord.status == "VOIDED" {
+        return Err(OrderError::OrderNotEditable(ord.id, ord.status));
     }
 
-    let snap = load_order_snapshot(&txn, &req.order_id).await?;
-    let mut refund_delta = 0_i64;
-    for line_req in &req.lines {
-        let item = snap
-            .items
-            .iter()
-            .find(|i| i.id == line_req.item_id)
-            .ok_or_else(|| OrderError::OrderItemNotFound(line_req.item_id.clone()))?;
-        let new_cum_qty = item.refunded_quantity + line_req.refund_qty;
-        if line_req.refund_qty <= 0 || new_cum_qty > item.quantity {
-            return Err(OrderError::RefundExceedsBalance {
-                requested_cents: line_req.refund_qty,
-                remaining_cents: item.quantity - item.refunded_quantity,
+    let mut total_refund_delta = 0i64;
+    for rline in &req.lines {
+        if rline.refund_quantity <= 0 {
+            return Err(OrderError::InvalidCheckout(
+                "Refund quantity must be positive".into(),
+            ));
+        }
+        let item = order_items::Entity::find_by_id(&rline.order_item_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| OrderError::ItemNotFound(rline.order_item_id.clone()))?;
+        if item.order_id != req.order_id {
+            return Err(OrderError::ItemNotFound(rline.order_item_id.clone()));
+        }
+        let next_ref_qty = item.refunded_quantity + rline.refund_quantity;
+        if next_ref_qty > item.quantity {
+            return Err(OrderError::RefundQuantityExceeded {
+                item_id: item.id,
+                requested: next_ref_qty,
+                available: item.quantity - item.refunded_quantity,
             });
         }
-
-        let delta = compute_cumulative_refund(
-            Cents::new(item.net_line_amount_cents),
+        let line_refundable_total = item.net_line_total + item.tax_amount;
+        let delta = cumulative_refund_delta(
+            Cents(line_refundable_total),
             item.quantity,
-            new_cum_qty,
-            Cents::new(item.refunded_amount_cents),
-        )
-        .as_i64();
-        refund_delta += delta;
+            item.refunded_quantity,
+            next_ref_qty,
+        )?;
+        total_refund_delta += delta.0;
 
-        let new_cum_amt = item.refunded_amount_cents + delta;
-        let mut active_item: order_items::ActiveModel = item.clone().into();
-        active_item.refunded_quantity = Set(new_cum_qty);
-        active_item.refunded_amount_cents = Set(new_cum_amt);
-        active_item.update(&txn).await?;
+        let mut active_it: order_items::ActiveModel = item.into();
+        active_it.refunded_quantity = Set(next_ref_qty);
+        active_it.update(&txn).await?;
     }
 
-    let remaining = snap.order.net_amount_cents;
-    if refund_delta <= 0 || refund_delta > remaining {
-        return Err(OrderError::RefundExceedsBalance {
-            requested_cents: refund_delta,
-            remaining_cents: remaining,
+    if total_refund_delta <= 0 || ord.refunded_total + total_refund_delta > ord.net_total {
+        return Err(OrderError::RefundExceedsNetTotal {
+            order_id: ord.id,
+            attempted: ord.refunded_total + total_refund_delta,
+            net_total: ord.net_total,
         });
     }
 
-    let refund_method = choose_original_refund_method(&snap.payments, refund_delta);
-    let refunded_iso = req.refunded_at.to_rfc3339();
+    let payments = order_payments::Entity::find()
+        .filter(order_payments::Column::OrderId.eq(&req.order_id))
+        .all(&txn)
+        .await?;
+    let primary_method = payments
+        .first()
+        .map(|p| p.payment_method.clone())
+        .unwrap_or_else(|| "CASH".to_string());
+    let refunded_at_str = req.refunded_at.to_rfc3339();
+
     order_payments::ActiveModel {
-        id: Set(Uuid::now_v7().to_string()),
-        order_id: Set(snap.order.id.clone()),
-        payment_method: Set(refund_method.clone()),
-        amount_cents: Set(-refund_delta),
-        tip_cents: Set(0),
-        rounding_adjustment_cents: Set(0),
-        external_ref_no: Set(None),
-        paid_at: Set(refunded_iso.clone()),
+        id: Set(Uuid::new_v4().to_string()),
+        order_id: Set(req.order_id.clone()),
+        payment_method: Set(primary_method.clone()),
+        amount: Set(-total_refund_delta),
+        status: Set("REFUNDED".to_string()),
+        created_at: Set(refunded_at_str.clone()),
     }
     .insert(&txn)
     .await?;
 
-    let order_id = snap.order.id.clone();
-    let session_id = snap.order.session_id.clone();
-    let next_refunded = snap.order.refunded_amount_cents + refund_delta;
-    let next_net = snap.order.net_amount_cents - refund_delta;
-    let next_status = if next_net == 0 { "REFUNDED" } else { "PARTIALLY_REFUNDED" };
-    let mut active_ord: orders::ActiveModel = snap.order.into();
-    active_ord.refunded_amount_cents = Set(next_refunded);
-    active_ord.net_amount_cents = Set(next_net);
+    if primary_method == "GIFT_CARD" {
+        if let Some(ref card_id) = req.gift_card_id {
+            refund_gift_card_in_tx(
+                &txn,
+                RefundGiftCardRequest {
+                    card_id: card_id.clone(),
+                    order_id: req.order_id.clone(),
+                    amount: Cents(total_refund_delta),
+                    actor_id: req.actor_id.clone(),
+                    refunded_at: refunded_at_str.clone(),
+                },
+            )
+            .await
+            .map_err(|e| OrderError::InvalidCheckout(e.to_string()))?;
+        }
+    } else if primary_method == "CASH" {
+        cash_drawer_movements::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            session_id: Set(ord.session_id.clone()),
+            actor_id: Set(req.actor_id.clone()),
+            movement_type: Set("CASH_REFUND".to_string()),
+            amount: Set(total_refund_delta),
+            reason: Set(format!("Order {} refund", ord.order_no)),
+            created_at: Set(refunded_at_str.clone()),
+        }
+        .insert(&txn)
+        .await?;
+    }
+
+    let next_refunded = ord.refunded_total + total_refund_delta;
+    let next_status = if next_refunded >= ord.net_total {
+        "REFUNDED"
+    } else {
+        "PARTIALLY_REFUNDED"
+    };
+    let mut active_ord: orders::ActiveModel = ord.into();
+    active_ord.refunded_total = Set(next_refunded);
     active_ord.status = Set(next_status.to_string());
     active_ord.update(&txn).await?;
 
-    if refund_method == "CASH" {
-        if let Some(sess) = pos_sessions::Entity::find_by_id(session_id.clone()).one(&txn).await? {
-            update_session_expected_cash(&txn, sess, -refund_delta).await?;
-        }
-    }
-
-    append_order_event(
+    append_refund_event(
         &txn,
-        &session_id,
-        &order_id,
-        &req.idempotency_key,
+        &req.order_id,
         &req.actor_id,
-        "ORDER_REFUNDED",
-        -refund_delta,
-        &json!({ "method": refund_method, "reason": req.reason }).to_string(),
-        &refunded_iso,
+        total_refund_delta,
+        &refunded_at_str,
+    )
+    .await?;
+    enqueue_sync_event(
+        &txn,
+        "REFUND",
+        &req.order_id,
+        json!({ "order_id": req.order_id, "refund_delta": total_refund_delta }),
+        &refunded_at_str,
     )
     .await?;
 
     txn.commit().await?;
-    load_order_snapshot(db, &order_id).await
+    load_order_snapshot(db, &req.order_id).await
 }
 
-fn choose_original_refund_method(payments: &[order_payments::Model], needed: i64) -> String {
-    for preferred in ["EFTPOS", "GIFT_CARD", "CASH"] {
-        let net_method_paid: i64 = payments
-            .iter()
-            .filter(|p| p.payment_method == preferred)
-            .map(|p| p.amount_cents)
-            .sum();
-        if net_method_paid >= needed {
-            return preferred.to_string();
-        }
+async fn append_refund_event<C: ConnectionTrait>(
+    conn: &C,
+    order_id: &str,
+    actor_id: &str,
+    refund_delta: i64,
+    created_at: &str,
+) -> Result<(), OrderError> {
+    let last = order_events::Entity::find()
+        .filter(order_events::Column::OrderId.eq(order_id))
+        .order_by_desc(order_events::Column::CreatedAt)
+        .order_by_desc(order_events::Column::Id)
+        .one(conn)
+        .await?;
+    let payload = json!({ "order_id": order_id, "refund_delta": refund_delta }).to_string();
+    let event_hash = next_chain_hash(last.as_ref().map(|r| r.event_hash.as_str()), &payload);
+    order_events::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        order_id: Set(order_id.to_string()),
+        event_type: Set("ORDER_REFUNDED".to_string()),
+        actor_id: Set(actor_id.to_string()),
+        payload_json: Set(payload),
+        prev_hash: Set(last.map(|r| r.event_hash)),
+        event_hash: Set(event_hash),
+        created_at: Set(created_at.to_string()),
     }
-    payments
-        .first()
-        .map_or_else(|| "CASH".to_string(), |p| p.payment_method.clone())
+    .insert(conn)
+    .await?;
+    Ok(())
 }
+
+#[allow(dead_code)]
+fn _touch_stmt(_: Statement, _: DatabaseBackend) {}
