@@ -1,15 +1,17 @@
-//! Loyalty & Prepaid Gift Card domain: deferred liability issuance, atomic redemption,
-//! original-path gift card refunds, and customer stamp accrual/clawback.
+//! Loyalty & Gift Card domain: digital stamp cards and atomic prepaid gift card ledger.
 
 pub mod error;
+pub mod gift_card;
 pub mod models;
 pub mod service;
 
 pub use error::LoyaltyError;
+pub use gift_card::{
+    issue_gift_card, issue_gift_card_in_tx, redeem_gift_card_atomic, redeem_gift_card_in_tx,
+    refund_gift_card, refund_gift_card_in_tx,
+};
 pub use models::{
-    CustomerStampStatus, GiftCardLedgerResult, IssueGiftCardRequest, RedeemGiftCardRequest,
-    RefundGiftCardRequest, StampAdjustmentRequest,
+    GiftCardDto, IssueGiftCardRequest, RedeemGiftCardRequest, RefundGiftCardRequest,
+    StampResultDto,
 };
-pub use service::{
-    adjust_customer_stamps, issue_gift_card, redeem_gift_card_atomic, refund_to_gift_card,
-};
+pub use service::{adjust_customer_stamps, adjust_customer_stamps_in_tx};
